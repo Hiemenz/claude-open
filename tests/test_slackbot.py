@@ -844,18 +844,14 @@ def test_mention_is_acknowledged_before_panel_is_built():
 
 # ---- panel layout -------------------------------------------------------
 
-def test_running_session_is_one_line_with_link_and_menu(monkeypatch):
+def test_running_session_is_one_named_stop_button(monkeypatch):
     monkeypatch.setattr(slackbot, "_known_session_url", lambda name: "https://claude.ai/code/session_abc")
-    blocks = slackbot._running_blocks([f"{slackbot.DEVICE_NAME}-Alpha"], [])
-    assert len(blocks) == 2  # title plus one line
-    assert "<https://claude.ai/code/session_abc|Open ↗>" in blocks[1]["text"]["text"]
-    assert [o["value"] for o in blocks[1]["accessory"]["options"]] == ["stop"]
-
-
-def test_running_session_menu_offers_get_link_when_unknown(monkeypatch, tmp_path):
-    monkeypatch.setattr(slackbot, "_known_session_url", lambda name: None)
-    blocks = slackbot._running_blocks([slackbot._repo_session_name("alpha")], [tmp_path / "alpha"])
-    assert [o["value"] for o in blocks[1]["accessory"]["options"]] == ["link", "stop"]
+    name = f"{slackbot.DEVICE_NAME}-Alpha"
+    _, actions, links = slackbot._running_blocks([name], [])
+    (button,) = actions["elements"]
+    assert button["text"]["text"] == "Stop Alpha"
+    assert button["action_id"] == f"session_kill:{name}"
+    assert "<https://claude.ai/code/session_abc|Alpha>" in links["elements"][0]["text"]
 
 
 def test_start_blocks_have_a_button_per_idle_repo(tmp_path):
@@ -875,9 +871,8 @@ def test_launch_replaces_the_launching_message(tmp_path):
 
 # ---- stop confirmation, idle warning, tasks, unsaved work, favorites ----
 
-def test_stop_button_asks_for_confirmation():
-    button = slackbot._stop_button(f"{slackbot.DEVICE_NAME}-Alpha")
-    assert button["confirm"]["style"] == "danger"
+def test_stop_button_stops_without_confirmation():
+    assert "confirm" not in slackbot._stop_button("a")
 
 
 def test_idle_session_is_warned_once_then_can_be_kept(monkeypatch):
@@ -947,7 +942,6 @@ def test_every_panel_control_has_a_handler(monkeypatch, tmp_path):
         slackbot._toolbar_block(),
     ]
     action_ids = [e["action_id"] for b in blocks if b["type"] == "actions" for e in b["elements"]]
-    action_ids += [b["accessory"]["action_id"] for b in blocks if "accessory" in b]
     action_ids.append("session_keep:x")
     for action_id in action_ids:
         assert any(
