@@ -1243,27 +1243,30 @@ def _running_blocks(
     idle: dict[str, float] | None = None,
     unsaved: set[Path] = frozenset(),
 ) -> list:
-    """Each running session with its idle time, Open (or Get link) and Stop."""
+    """One row per running session: a link button named for it, and Stop."""
     title = f"*Running ({len(sessions)})*" if sessions else "_No sessions running._"
     blocks: list[dict] = [{"type": "section", "text": {"type": "mrkdwn", "text": title}}]
     repo_for = {_repo_session_name(r.name): r for r in repos}
     for name in sessions[:10]:  # Slack allows 50 blocks per message
         repo = repo_for.get(name)
         url = _known_session_url(name)
-        buttons = []
-        if url:
-            buttons.append(_button("Open", f"session_open:{name}", url=url, style="primary"))
-        elif repo:
-            # Launching a running repo fetches its existing link.
-            buttons.append(_button("Get link", f"repo_launch_named:{repo}"))
-        buttons.append(_stop_button(name))
-        label = f"⚡ *{name.removeprefix(DEVICE_NAME + '-')}*"
+        # One row per session: Slack can't put two buttons beside a line of text,
+        # so the session's name and idle time go on the link button.
+        label = name.removeprefix(DEVICE_NAME + "-")
         if repo in unsaved:
             label += " ●"
         if idle and name in idle:
             age = _format_idle(idle[name])
-            label += "  ·  active now" if age == "just now" else f"  ·  idle {age.removesuffix(' ago')}"
-        blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": label}})
+            label += " · now" if age == "just now" else f" · {age.split()[0]}"
+        buttons = []
+        if url:
+            buttons.append(_button(f"{label}  ↗", f"session_open:{name}", url=url, style="primary"))
+        elif repo:
+            # Launching a running repo fetches its existing link.
+            buttons.append(_button(f"{label}  · get link", f"repo_launch_named:{repo}"))
+        else:
+            blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": f"*{label}*"}})
+        buttons.append(_stop_button(name))
         blocks.append({"type": "actions", "elements": buttons})
     return blocks
 
