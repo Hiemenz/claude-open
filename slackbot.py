@@ -32,12 +32,14 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import socket
 import subprocess
 import threading
 import time
 import tomllib
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -69,6 +71,8 @@ LOG_LINES = 20
 
 IDLE_TIMEOUT_HOURS = float(os.environ.get("SESSION_IDLE_TIMEOUT_HOURS", "72"))
 IDLE_CHECK_INTERVAL_SECONDS = 60 * 60
+IDLE_WARNING_HOURS = float(os.environ.get("SESSION_IDLE_WARNING_HOURS", "12"))
+FAVORITES_FILE = Path.home() / ".cache" / "claude-open" / "favorites.json"
 
 DEVICE_NAME = socket.gethostname()
 
@@ -106,6 +110,7 @@ MAX_OUTPUT_CHARS = 3500  # keep code blocks well under Slack's message size limi
 
 _pane_snapshots: dict[str, tuple[str, float]] = {}
 _login_alert_sent = False
+_idle_warned: set[str] = set()
 
 
 def _post_error(message: str, exc: BaseException | None = None) -> None:
@@ -302,7 +307,8 @@ def _session_has_live_claude(session_name: str) -> bool:
 
 AUTH_URL_RE = re.compile(r"https?://\S*(auth|login|oauth|authorize)\S*", re.IGNORECASE)
 SESSION_URL_RE = re.compile(r"https://claude\.ai/code/session_[A-Za-z0-9]+")
-TRUST_PROMPT = "Is this a project you created or one you trust"
+# Claude Code has worded this prompt both ways.
+TRUST_PROMPTS = ("Is this a project you created or one you trust", "Trust this folder?")
 
 
 def _fetch_url_via_rc(session_name: str, timeout: float = 4.0) -> str | None:
@@ -334,7 +340,7 @@ def _fetch_url_via_rc(session_name: str, timeout: float = 4.0) -> str | None:
 
 
 TRUST_YES_SELECTED_RE = re.compile(r"❯\s*(\d\.\s*)?Yes, I trust this folder")
-TRUST_MENU_READY = "Enter to confirm"
+TRUST_MENU_READY = "enter to confirm"
 
 
 def _extract_session_url(session_name: str, timeout: float = 15.0) -> str | None:
@@ -355,7 +361,7 @@ def _extract_session_url(session_name: str, timeout: float = 15.0) -> str | None
         match = SESSION_URL_RE.search(pane)
         if match:
             return match.group(0)
-        if TRUST_PROMPT in pane and TRUST_MENU_READY in pane:
+        if any(p in pane for p in TRUST_PROMPTS) and TRUST_MENU_READY in pane.lower():
             if TRUST_YES_SELECTED_RE.search(pane):
                 subprocess.run([TMUX_BIN, "send-keys", "-t", session_name, "Enter"])
             else:
@@ -407,14 +413,23 @@ def claude_login_status(timeout: float = 10.0) -> tuple[bool | None, str | None]
 def launch_remote_control(
     repo_path: Path,
     channel_name: str = "",
+    task: str = "",
 ) -> tuple[str, str | None]:
     session_name = _repo_session_name(repo_path.name)
     source = f"#{channel_name}" if channel_name else "Slack"
     device_tag = f"on *{DEVICE_NAME}*"
 
+    if task and tmux_session_exists(session_name):
+        return (
+            f"Session *{session_name}* is already running, so the task was not sent. "
+            "Stop it first, or type the task into the session.",
+            None,
+        )
+
     if tmux_session_exists(session_name):
         url = _extract_session_url(session_name, timeout=1.0) or _fetch_url_via_rc(session_name)
         if url:
+            _remember_session_url(session_name, url)
             return (
                 f"Session *{session_name}* is already running in `{repo_path}` "
                 f"({source}, {device_tag})\n{url}",
@@ -428,17 +443,23 @@ def launch_remote_control(
             )
         subprocess.run([TMUX_BIN, "kill-session", "-t", session_name], capture_output=True)
 
+    claude_command = f"{CLAUDE_BIN} --remote-control {session_name}"
+    if task:
+        # tmux runs this through a shell; "--" keeps a leading "-" from being read as an option.
+        claude_command += f" -- {shlex.quote(task)}"
+
     subprocess.run(
         [
             TMUX_BIN, "new-session", "-d", "-s", session_name,
             "-c", str(repo_path),
-            f"{CLAUDE_BIN} --remote-control {session_name}",
+            claude_command,
         ],
         check=True,
     )
 
     url = _extract_session_url(session_name)
     if url:
+        _remember_session_url(session_name, url)
         suffix = f"\n{url}"
         auth = None
     else:
@@ -771,12 +792,7 @@ def _handle_message_content(content: str, channel_id: str, say) -> None:
             blocks.append({
                 "type": "section",
                 "text": {"type": "mrkdwn", "text": f"{i}. ⚡ *{name}*"},
-                "accessory": {
-                    "type": "button",
-                    "text": {"type": "plain_text", "text": "Kill"},
-                    "action_id": f"inline_session_kill:{name}",
-                    "style": "danger",
-                },
+                "accessory": _stop_button(name, "inline_session_kill"),
             })
         say(blocks=blocks, text="Running Claude sessions")
         return
@@ -968,6 +984,40 @@ def _is_allowed_request(body: dict) -> bool:
     return _request_channel(body) == ALLOWED_CHANNEL_ID
 
 
+# Slack redelivers an event it thinks wasn't acknowledged.
+DEDUP_TTL_SECONDS = 600
+_seen_requests: dict[str, float] = {}
+_seen_lock = threading.Lock()
+
+
+def _is_duplicate_request(body: dict) -> bool:
+    """True if this event, click or submission was already received."""
+    key = body.get("event_id") or body.get("trigger_id")
+    if not key:
+        return False
+    now = time.monotonic()
+    with _seen_lock:
+        for old, seen_at in list(_seen_requests.items()):
+            if now - seen_at > DEDUP_TTL_SECONDS:
+                del _seen_requests[old]
+        if key in _seen_requests:
+            return True
+        _seen_requests[key] = now
+    return False
+
+
+def _reply_with_panel(bot, say, client) -> None:
+    """Acknowledge an @mention right away, then turn that message into the panel."""
+    posted = say(text=f"Got it — loading the *{DEVICE_NAME}* panel…")
+    try:
+        bot.update_message(client, posted["channel"], posted["ts"])
+    except Exception as exc:
+        _post_error("Failed to build the panel", exc)
+        client.chat_update(
+            channel=posted["channel"], ts=posted["ts"], text=f"Failed to build the panel: {exc}"
+        )
+
+
 # ---------------------------------------------------------------------------
 # Background reaper thread
 # ---------------------------------------------------------------------------
@@ -982,10 +1032,42 @@ def _idle_reaper_loop(slack_client) -> None:
             _post_error("Unhandled error in idle reaper", exc)
 
 
+def keep_session(session_name: str) -> str:
+    """Reset a session's idle timer."""
+    if not tmux_session_exists(session_name):
+        return f"*{session_name}* is no longer running."
+    screen_hash, _ = _pane_snapshots.get(session_name, ("", 0.0))
+    _pane_snapshots[session_name] = (screen_hash, time.time())
+    _idle_warned.discard(session_name)
+    return f"Keeping *{session_name}*. Its idle timer has restarted."
+
+
+def _warn_idle_sessions(slack_client) -> None:
+    """Post one warning, with a Keep button, before a session is auto-closed."""
+    warn_at = IDLE_TIMEOUT_HOURS - IDLE_WARNING_HOURS
+    for name, hours in list_session_idle_hours().items():
+        if hours < warn_at:
+            _idle_warned.discard(name)
+        elif hours < IDLE_TIMEOUT_HOURS and name not in _idle_warned:
+            text = (
+                f"*{name}* has been idle {int(hours)}h and will be closed in "
+                f"about {max(1, int(IDLE_TIMEOUT_HOURS - hours))}h."
+            )
+            slack_client.chat_postMessage(channel=ALLOWED_CHANNEL_ID, text=text, blocks=[
+                {"type": "section", "text": {"type": "mrkdwn", "text": text}},
+                {"type": "actions", "elements": [
+                    _button("Keep", f"session_keep:{name}", style="primary"),
+                    _stop_button(name, "inline_session_kill"),
+                ]},
+            ])
+            _idle_warned.add(name)
+
+
 def _reaper_tick(slack_client) -> None:
     global _login_alert_sent
     for name in list_active_sessions():
         _update_pane_snapshot(name)
+    _warn_idle_sessions(slack_client)
     killed = reap_idle_sessions()
     if killed:
         names = ", ".join(f"*{n}*" for n in killed)
@@ -1083,43 +1165,240 @@ def _programs_blocks(programs: dict) -> list:
     return blocks
 
 
-def _repos_blocks(repos: list[Path], sessions: list[str]) -> list:
-    """One button per repo: repo name in the button text, Kill (red) or Launch (green)."""
-    session_set = set(sessions)
-    blocks: list[dict] = [
-        {"type": "divider"},
-        {"type": "section", "text": {"type": "mrkdwn", "text": "*Repos*"}},
-    ]
+def _remember_session_url(session_name: str, url: str) -> None:
+    """Store the link on the tmux session, so it survives a bot restart."""
+    subprocess.run(
+        [TMUX_BIN, "set-option", "-t", session_name, "@session_url", url], capture_output=True
+    )
+
+
+def _known_session_url(session_name: str) -> str | None:
+    """The session's link, without typing anything into the session."""
+    for command in (
+        ["show-options", "-v", "-t", session_name, "@session_url"],
+        ["capture-pane", "-t", session_name, "-p", "-S", "-2000"],
+    ):
+        result = subprocess.run([TMUX_BIN, *command], capture_output=True, text=True)
+        matches = SESSION_URL_RE.findall(result.stdout or "")
+        if matches:
+            return matches[-1]
+    return None
+
+
+def _button(label: str, action_id: str, **extra) -> dict:
+    return {"type": "button", "text": {"type": "plain_text", "text": label[:75]}, "action_id": action_id, **extra}
+
+
+def _has_unsaved_work(repo: Path) -> bool:
+    """True if the repo has uncommitted changes or unpushed commits."""
+    try:
+        result = subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(repo), "status", "--porcelain", "--branch"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    if result.returncode != 0:
+        return False
+    branch, *changes = result.stdout.splitlines() or [""]
+    return bool(changes) or "[ahead" in branch
+
+
+def _unsaved_repos(repos: list[Path]) -> set[Path]:
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        return {repo for repo, unsaved in zip(repos, pool.map(_has_unsaved_work, repos)) if unsaved}
+
+
+def _load_favorites() -> list[str]:
+    try:
+        return list(json.loads(FAVORITES_FILE.read_text()))
+    except (OSError, ValueError, TypeError):
+        return []
+
+
+def _save_favorites(names: list[str]) -> None:
+    FAVORITES_FILE.parent.mkdir(parents=True, exist_ok=True)
+    FAVORITES_FILE.write_text(json.dumps(names))
+
+
+def _stop_button(session_name: str, action: str = "session_kill") -> dict:
+    def plain(text: str) -> dict:
+        return {"type": "plain_text", "text": text}
+
+    label = session_name.removeprefix(DEVICE_NAME + "-")
+    return _button("Stop", f"{action}:{session_name}", style="danger", confirm={
+        "title": plain("Stop session?"),
+        "text": plain(f"Stop {label}? Anything it is doing now is lost."),
+        "confirm": plain("Stop"),
+        "deny": plain("Cancel"),
+        "style": "danger",
+    })
+
+
+def _running_blocks(
+    sessions: list[str],
+    repos: list[Path],
+    idle: dict[str, float] | None = None,
+    unsaved: set[Path] = frozenset(),
+) -> list:
+    """Each running session with its idle time, Open (or Get link) and Stop."""
+    title = f"*Running ({len(sessions)})*" if sessions else "_No sessions running._"
+    blocks: list[dict] = [{"type": "section", "text": {"type": "mrkdwn", "text": title}}]
+    repo_for = {_repo_session_name(r.name): r for r in repos}
+    for name in sessions[:10]:  # Slack allows 50 blocks per message
+        repo = repo_for.get(name)
+        url = _known_session_url(name)
+        buttons = []
+        if url:
+            buttons.append(_button("Open", f"session_open:{name}", url=url, style="primary"))
+        elif repo:
+            # Launching a running repo fetches its existing link.
+            buttons.append(_button("Get link", f"repo_launch_named:{repo}"))
+        buttons.append(_stop_button(name))
+        label = f"⚡ *{name.removeprefix(DEVICE_NAME + '-')}*"
+        if repo in unsaved:
+            label += " ●"
+        if idle and name in idle:
+            age = _format_idle(idle[name])
+            label += "  ·  active now" if age == "just now" else f"  ·  idle {age.removesuffix(' ago')}"
+        blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": label}})
+        blocks.append({"type": "actions", "elements": buttons})
+    return blocks
+
+
+def _start_blocks(
+    repos: list[Path],
+    sessions: list[str],
+    unsaved: set[Path] = frozenset(),
+    favorites: list[str] = (),
+) -> list:
+    """One button for each repo that isn't already running, favorites first."""
     if not repos:
-        blocks.append({
+        return [{
             "type": "section",
             "text": {"type": "mrkdwn", "text": f"_No repos found in `{GIT_ROOT}`_"},
+        }]
+    idle = [r for r in repos if _repo_session_name(r.name) not in set(sessions)][:100]
+    groups = [
+        ("*Favorites*", [r for r in idle if r.name in favorites]),
+        ("*Start a session*", [r for r in idle if r.name not in favorites]),
+    ]
+    blocks: list[dict] = []
+    for title, group in groups:
+        if not group:
+            continue
+        blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": title}})
+        for i in range(0, len(group), 25):  # Slack's limit per row of buttons
+            blocks.append({
+                "type": "actions",
+                "elements": [
+                    _button(f"{r.name} ●" if r in unsaved else r.name, f"repo_launch_named:{r}")
+                    for r in group[i:i + 25]
+                ],
+            })
+    if unsaved:
+        blocks.append({
+            "type": "context",
+            "elements": [{"type": "mrkdwn", "text": "● = uncommitted or unpushed work"}],
         })
-        return blocks
-    # Two buttons per actions row to save vertical space on mobile
-    repo_list = repos[:24]
-    for i in range(0, len(repo_list), 2):
-        pair = repo_list[i:i + 2]
-        elements = []
-        for repo in pair:
-            session_name = _repo_session_name(repo.name)
-            running = session_name in session_set
-            if running:
-                elements.append({
-                    "type": "button",
-                    "text": {"type": "plain_text", "text": f"⏹ {repo.name}"},
-                    "action_id": f"session_kill:{session_name}",
-                    "style": "danger",
-                })
-            else:
-                elements.append({
-                    "type": "button",
-                    "text": {"type": "plain_text", "text": f"▶ {repo.name}"},
-                    "action_id": f"repo_launch_named:{repo}",
-                    "style": "primary",
-                })
-        blocks.append({"type": "actions", "elements": elements})
     return blocks
+
+
+def _panel(programs: dict) -> list:
+    sessions = list_active_sessions()
+    repos = list_repos()
+    unsaved = _unsaved_repos(repos)
+    blocks = _running_blocks(sessions, repos, list_session_idle_hours(), unsaved)
+    blocks.extend(_start_blocks(repos, sessions, unsaved, _load_favorites()))
+    blocks.extend(_programs_blocks(programs))
+    blocks.append(_toolbar_block())
+    return blocks
+
+
+def _toolbar_block() -> dict:
+    return {
+        "type": "actions",
+        "elements": [
+            _button("Start with a task…", "task_modal_open"),
+            _button("New project", "new_project_modal_open"),
+            _button("Clone", "clone_modal_open"),
+            _button("Refresh", "panel_refresh"),
+            {
+                "type": "overflow",
+                "action_id": "panel_more",
+                "options": [
+                    {"text": {"type": "plain_text", "text": label}, "value": value}
+                    for label, value in (("Stats", "stats"), ("Activity", "activity"), ("Run bash…", "bash"), ("Edit favorites…", "favorites"))
+                ],
+            },
+        ],
+    }
+
+
+def _repo_option(repo: Path, value: str) -> dict:
+    return {"text": {"type": "plain_text", "text": repo.name[:75]}, "value": value}
+
+
+def _modal(callback_id: str, title: str, submit: str, blocks: list) -> dict:
+    return {
+        "type": "modal",
+        "callback_id": callback_id,
+        "title": {"type": "plain_text", "text": title},
+        "submit": {"type": "plain_text", "text": submit},
+        "close": {"type": "plain_text", "text": "Cancel"},
+        "blocks": blocks,
+    }
+
+
+def _task_modal(repos: list[Path]) -> dict:
+    return _modal("task_modal", "Start with a task", "Start", [
+        {
+            "type": "input",
+            "block_id": "task_repo_block",
+            "label": {"type": "plain_text", "text": "Repo"},
+            "element": {
+                "type": "static_select",
+                "action_id": "task_repo",
+                "options": [_repo_option(r, str(r)) for r in repos[:100]],
+            },
+        },
+        {
+            "type": "input",
+            "block_id": "task_text_block",
+            "label": {"type": "plain_text", "text": "What should Claude do?"},
+            "element": {"type": "plain_text_input", "action_id": "task_text", "multiline": True},
+        },
+    ])
+
+
+def _favorites_modal(repos: list[Path], favorites: list[str]) -> dict:
+    options = [_repo_option(r, r.name) for r in repos[:100]]
+    element = {"type": "multi_static_select", "action_id": "favorites", "options": options}
+    chosen = [o for o in options if o["value"] in favorites]
+    if chosen:  # Slack rejects an empty initial_options
+        element["initial_options"] = chosen
+    return _modal("favorites_modal", "Favorite repos", "Save", [{
+        "type": "input",
+        "block_id": "favorites_block",
+        "optional": True,
+        "label": {"type": "plain_text", "text": "Show these first"},
+        "element": element,
+    }])
+
+
+def _launch_in_place(client, say, repo: Path, task: str = "") -> None:
+    """Post "Launching…" at once, then turn that same message into the result."""
+    posted = say(text=f"Launching *{repo.name}*…")
+    try:
+        reply, auth = launch_remote_control(repo, task=task)
+    except subprocess.CalledProcessError as exc:
+        _post_error("Failed to start session", exc)
+        reply, auth = f"Failed to start session: {exc}", None
+    client.chat_update(channel=posted["channel"], ts=posted["ts"], text=reply)
+    if auth:
+        say(text=f"*Authorization required:* {auth}")
 
 
 # ---------------------------------------------------------------------------
@@ -1132,31 +1411,22 @@ def main() -> None:
     from slack_sdk import WebClient
 
     slack_client = WebClient(token=SLACK_BOT_TOKEN)
-    bot = SlackBot(DEVICE_NAME)
+    class PanelBot(SlackBot):
+        def _setup_default_handlers(self) -> None:
+            # Registered first, so it takes precedence over the base @mention handler.
+            @self._app.event("app_mention")
+            def handle_mention(say, client):
+                _reply_with_panel(self, say, client)
+
+            super()._setup_default_handlers()
+
+    bot = PanelBot(DEVICE_NAME)
 
     # ---- Panel blocks -------------------------------------------------------
 
     @bot.add_blocks
     def _panel_blocks():
-        programs = _load_programs()
-        sessions = list_active_sessions()
-        repos = list_repos()
-        blocks = []
-        blocks.extend(_repos_blocks(repos, sessions))
-        blocks.extend(_programs_blocks(programs))
-        blocks.append({"type": "divider"})
-        blocks.append({
-            "type": "actions",
-            "elements": [
-                {"type": "button", "text": {"type": "plain_text", "text": "📊 Stats"}, "action_id": "bot_stats"},
-                {"type": "button", "text": {"type": "plain_text", "text": "⚡ Activity"}, "action_id": "bot_activity"},
-                {"type": "button", "text": {"type": "plain_text", "text": "💻 Bash…"}, "action_id": "bash_modal_open"},
-                {"type": "button", "text": {"type": "plain_text", "text": "📁 New Project…"}, "action_id": "new_project_modal_open"},
-                {"type": "button", "text": {"type": "plain_text", "text": "🔗 Clone…"}, "action_id": "clone_modal_open"},
-                {"type": "button", "text": {"type": "plain_text", "text": "🔄 Refresh"}, "action_id": "panel_refresh"},
-            ],
-        })
-        return blocks
+        return _panel(_load_programs())
 
     # ---- Program actions ---------------------------------------------------
 
@@ -1254,16 +1524,42 @@ def main() -> None:
     def _repo_launch_named(ack, body, client, say):
         ack()
         path = body["actions"][0]["action_id"].split(":", 1)[1]
-        say(text=f"Launching *{Path(path).name}*…")
-        try:
-            reply, auth = launch_remote_control(Path(path))
-        except subprocess.CalledProcessError as exc:
-            _post_error("Failed to start session", exc)
-            reply, auth = f"Failed to start session: {exc}", None
-        say(text=reply)
-        if auth:
-            say(text=f"*Authorization required:* {auth}")
+        _launch_in_place(client, say, Path(path))
         bot.update_message(client, body["channel"]["id"], body["message"]["ts"])
+
+    @bot.action(re.compile(r"session_open:.+"))
+    def _session_open(ack):
+        ack()  # the button's url opens the session; Slack still expects an ack
+
+    @bot.action("panel_more")
+    def _panel_more(ack, body, client, say):
+        choice = body["actions"][0]["selected_option"]["value"]
+        if choice == "bash":
+            _bash_modal_open(ack, body, client)
+            return
+        ack()
+        if choice == "favorites":
+            client.views_open(trigger_id=body["trigger_id"], view=_favorites_modal(list_repos(), _load_favorites()))
+            return
+        say(text=pi_stats() if choice == "stats" else session_activity_report())
+
+    @bot.action("task_modal_open")
+    def _task_modal_open(ack, body, client, say):
+        ack()
+        sessions = set(list_active_sessions())
+        idle = [r for r in list_repos() if _repo_session_name(r.name) not in sessions]
+        if not idle:
+            say(text="Every repo already has a running session.")
+            return
+        client.views_open(trigger_id=body["trigger_id"], view=_task_modal(idle))
+
+    @bot.action(re.compile(r"session_keep:.+"))
+    def _session_keep(ack, body, client):
+        ack()
+        name = body["actions"][0]["action_id"].split(":", 1)[1]
+        client.chat_update(
+            channel=body["channel"]["id"], ts=body["message"]["ts"], text=keep_session(name), blocks=[]
+        )
 
     @bot.action("clone_modal_open")
     def _clone_modal_open(ack, body, client):
@@ -1421,7 +1717,9 @@ def main() -> None:
     def _only_allowed_channel(body, next):
         # Covers buttons, modals and the @mention panel, not just messages.
         if _is_allowed_request(body):
-            return next()
+            if not _is_duplicate_request(body):
+                return next()
+            print(f"Ignored duplicate delivery of {body.get('event_id') or body.get('trigger_id')}")
         # Ack and drop without running any listener.
         return BoltResponse(status=200, body="")
 
@@ -1434,6 +1732,28 @@ def main() -> None:
         )
         client.chat_postMessage(channel=ALLOWED_CHANNEL_ID, text=f"Running `{cmd}`…")
         client.chat_postMessage(channel=ALLOWED_CHANNEL_ID, text=run_bash_command(cmd))
+
+    @app.view("task_modal")
+    def _task_submit(ack, body, client):
+        ack()
+        values = body["view"]["state"]["values"]
+        repo = Path(values["task_repo_block"]["task_repo"]["selected_option"]["value"])
+        task = values["task_text_block"]["task_text"]["value"].strip()
+
+        def say(**kwargs):
+            return client.chat_postMessage(channel=ALLOWED_CHANNEL_ID, **kwargs)
+
+        _launch_in_place(client, say, repo, task)
+
+    @app.view("favorites_modal")
+    def _favorites_submit(ack, body, client):
+        ack()
+        picked = body["view"]["state"]["values"]["favorites_block"]["favorites"]["selected_options"]
+        _save_favorites([option["value"] for option in picked])
+        client.chat_postMessage(
+            channel=ALLOWED_CHANNEL_ID,
+            text=f"Saved {len(picked)} favorite(s). Refresh the panel to see them.",
+        )
 
     @app.view("new_project_modal")
     def _new_project_submit(ack, body, client):
