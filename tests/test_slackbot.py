@@ -844,25 +844,31 @@ def test_mention_is_acknowledged_before_panel_is_built():
 
 # ---- panel layout -------------------------------------------------------
 
-def test_running_session_is_one_line_with_link_and_menu(monkeypatch):
+def test_running_session_is_one_named_stop_button(monkeypatch):
     monkeypatch.setattr(slackbot, "_known_session_url", lambda name: "https://claude.ai/code/session_abc")
-    blocks = slackbot._running_blocks([f"{slackbot.DEVICE_NAME}-Alpha"], [])
-    assert len(blocks) == 2  # title plus one line
-    assert "<https://claude.ai/code/session_abc|Open ↗>" in blocks[1]["text"]["text"]
-    assert [o["value"] for o in blocks[1]["accessory"]["options"]] == ["stop"]
+    name = f"{slackbot.DEVICE_NAME}-Alpha"
+    _, actions, links = slackbot._running_blocks([name], [])
+    (button,) = actions["elements"]
+    assert button["text"]["text"] == "Stop Alpha"
+    assert button["action_id"] == f"session_kill:{name}"
+    assert "<https://claude.ai/code/session_abc|Alpha>" in links["elements"][0]["text"]
 
 
-def test_running_session_menu_offers_get_link_when_unknown(monkeypatch, tmp_path):
-    monkeypatch.setattr(slackbot, "_known_session_url", lambda name: None)
-    blocks = slackbot._running_blocks([slackbot._repo_session_name("alpha")], [tmp_path / "alpha"])
-    assert [o["value"] for o in blocks[1]["accessory"]["options"]] == ["link", "stop"]
-
-
-def test_start_blocks_have_a_button_per_idle_repo(tmp_path):
+def test_start_blocks_show_favorites_and_recent_then_a_dropdown(monkeypatch, tmp_path):
     repos = [tmp_path / f"repo{i}" for i in range(30)]
-    blocks = slackbot._start_blocks(repos, [slackbot._repo_session_name("repo0")])
-    buttons = [e for b in blocks if b["type"] == "actions" for e in b["elements"]]
-    assert len(buttons) == 29
+    monkeypatch.setattr(slackbot, "_last_claude_activity", lambda path: int(path.split("repo")[-1]) or None)
+    blocks = slackbot._start_blocks(repos, [slackbot._repo_session_name("repo29")], favorites=["repo3"])
+    buttons, dropdown = [b["elements"] for b in blocks if b["type"] == "actions"]
+    assert [b["text"]["text"] for b in buttons] == ["repo3", "repo28", "repo27", "repo26", "repo25", "repo24"]
+    assert len(dropdown[0]["options"]) == 23
+
+
+def test_new_panel_deletes_the_previous_one():
+    client = MagicMock()
+    slackbot._replace_previous_panel(client, "C1", "1.0")
+    client.chat_delete.assert_not_called()
+    slackbot._replace_previous_panel(client, "C1", "2.0")
+    client.chat_delete.assert_called_once_with(channel="C1", ts="1.0")
 
 
 def test_launch_replaces_the_launching_message(tmp_path):
@@ -875,9 +881,8 @@ def test_launch_replaces_the_launching_message(tmp_path):
 
 # ---- stop confirmation, idle warning, tasks, unsaved work, favorites ----
 
-def test_stop_button_asks_for_confirmation():
-    button = slackbot._stop_button(f"{slackbot.DEVICE_NAME}-Alpha")
-    assert button["confirm"]["style"] == "danger"
+def test_stop_button_stops_without_confirmation():
+    assert "confirm" not in slackbot._stop_button("a")
 
 
 def test_idle_session_is_warned_once_then_can_be_kept(monkeypatch):
@@ -925,7 +930,6 @@ def test_favorites_are_saved_and_listed_first(monkeypatch, tmp_path):
     monkeypatch.setattr(slackbot, "FAVORITES_FILE", tmp_path / "favorites.json")
     slackbot._save_favorites(["beta"])
     blocks = slackbot._start_blocks([tmp_path / "alpha", tmp_path / "beta"], [], favorites=slackbot._load_favorites())
-    assert blocks[0]["text"]["text"] == "*Favorites*"
     assert blocks[1]["elements"][0]["text"]["text"] == "beta"
 
 
@@ -947,8 +951,7 @@ def test_every_panel_control_has_a_handler(monkeypatch, tmp_path):
         slackbot._toolbar_block(),
     ]
     action_ids = [e["action_id"] for b in blocks if b["type"] == "actions" for e in b["elements"]]
-    action_ids += [b["accessory"]["action_id"] for b in blocks if "accessory" in b]
-    action_ids.append("session_keep:x")
+    action_ids += ["session_keep:x", "panel_repo_select"]
     for action_id in action_ids:
         assert any(
             p == action_id if isinstance(p, str) else p.fullmatch(action_id) for p in patterns
