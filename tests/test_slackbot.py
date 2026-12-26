@@ -847,7 +847,8 @@ def test_mention_is_acknowledged_before_panel_is_built():
 def test_running_blocks_offer_open_and_stop_buttons(monkeypatch):
     monkeypatch.setattr(slackbot, "_known_session_url", lambda name: "https://claude.ai/code/session_abc")
     blocks = slackbot._running_blocks([f"{slackbot.DEVICE_NAME}-Alpha"], [])
-    open_button, stop_button = blocks[2]["elements"]
+    open_button, stop_button = blocks[1]["elements"]
+    assert open_button["text"]["text"].startswith("Alpha")
     assert open_button["url"] == "https://claude.ai/code/session_abc"
     assert stop_button["action_id"] == f"session_kill:{slackbot.DEVICE_NAME}-Alpha"
 
@@ -856,7 +857,7 @@ def test_running_blocks_offer_get_link_when_link_unknown(monkeypatch, tmp_path):
     monkeypatch.setattr(slackbot, "_known_session_url", lambda name: None)
     repo = tmp_path / "alpha"
     blocks = slackbot._running_blocks([slackbot._repo_session_name("alpha")], [repo])
-    assert blocks[2]["elements"][0]["action_id"] == f"repo_launch_named:{repo}"
+    assert blocks[1]["elements"][0]["action_id"] == f"repo_launch_named:{repo}"
 
 
 def test_start_blocks_have_a_button_per_idle_repo(tmp_path):
