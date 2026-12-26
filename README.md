@@ -137,6 +137,9 @@ URL — tap it from Discord to open the session on your phone.
 
 ## Idle session cleanup
 
+A warning with a **Keep** button is posted `SESSION_IDLE_WARNING_HOURS` (default 12)
+before a session is closed.
+
 Archiving a session in the Claude app only affects claude.ai — it does not
 touch the tmux session running on the Pi. To avoid sessions piling up, the
 bot checks hourly for tmux sessions with no activity (tmux's own
