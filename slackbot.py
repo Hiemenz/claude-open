@@ -73,6 +73,8 @@ IDLE_TIMEOUT_HOURS = float(os.environ.get("SESSION_IDLE_TIMEOUT_HOURS", "72"))
 IDLE_CHECK_INTERVAL_SECONDS = 60 * 60
 IDLE_WARNING_HOURS = float(os.environ.get("SESSION_IDLE_WARNING_HOURS", "12"))
 FAVORITES_FILE = Path.home() / ".cache" / "claude-open" / "favorites.json"
+PANEL_FILE = Path.home() / ".cache" / "claude-open" / "panel.json"
+RECENT_REPO_COUNT = 5
 
 DEVICE_NAME = socket.gethostname()
 
@@ -238,7 +240,11 @@ def _claude_project_mtime(session_name: str) -> float | None:
     )
     if pane.returncode != 0 or not pane.stdout.strip():
         return None
-    work_dir = pane.stdout.strip()
+    return _last_claude_activity(pane.stdout.strip())
+
+
+def _last_claude_activity(work_dir: str) -> float | None:
+    """When Claude last wrote to a transcript for this directory."""
     # Claude Code maps every non-alphanumeric char in the path to "-"
     project_dir = Path.home() / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9]", "-", work_dir)
     if not project_dir.is_dir():
@@ -1006,6 +1012,21 @@ def _is_duplicate_request(body: dict) -> bool:
     return False
 
 
+def _replace_previous_panel(client, channel: str, ts: str) -> None:
+    """Delete the last panel, so only the newest one is in the channel."""
+    try:
+        previous = json.loads(PANEL_FILE.read_text())
+    except (OSError, ValueError):
+        previous = None
+    PANEL_FILE.parent.mkdir(parents=True, exist_ok=True)
+    PANEL_FILE.write_text(json.dumps({"channel": channel, "ts": ts}))
+    if previous:
+        try:
+            client.chat_delete(channel=previous["channel"], ts=previous["ts"])
+        except Exception as exc:  # already deleted by hand, for instance
+            print(f"Could not delete the previous panel: {exc}")
+
+
 def _reply_with_panel(bot, say, client) -> None:
     """Acknowledge an @mention right away, then turn that message into the panel."""
     posted = say(text=f"Got it — loading the *{DEVICE_NAME}* panel…")
@@ -1016,6 +1037,8 @@ def _reply_with_panel(bot, say, client) -> None:
         client.chat_update(
             channel=posted["channel"], ts=posted["ts"], text=f"Failed to build the panel: {exc}"
         )
+        return
+    _replace_previous_panel(client, posted["channel"], posted["ts"])
 
 
 # ---------------------------------------------------------------------------
@@ -1263,36 +1286,54 @@ def _running_blocks(
     return blocks
 
 
+def _recent_repos(repos: list[Path], count: int = RECENT_REPO_COUNT) -> list[Path]:
+    """Repos Claude was used in most recently."""
+    used = [(when, repo) for repo in repos if (when := _last_claude_activity(str(repo)))]
+    return [repo for _, repo in sorted(used, key=lambda pair: pair[0], reverse=True)[:count]]
+
+
 def _start_blocks(
     repos: list[Path],
     sessions: list[str],
     unsaved: set[Path] = frozenset(),
     favorites: list[str] = (),
 ) -> list:
-    """One button for each repo that isn't already running, favorites first."""
+    """Buttons for favorite and recent repos, and a dropdown for the rest."""
     if not repos:
         return [{
             "type": "section",
             "text": {"type": "mrkdwn", "text": f"_No repos found in `{GIT_ROOT}`_"},
         }]
-    idle = [r for r in repos if _repo_session_name(r.name) not in set(sessions)][:100]
-    groups = [
-        ("*Favorites*", [r for r in idle if r.name in favorites]),
-        ("*Start a session*", [r for r in idle if r.name not in favorites]),
-    ]
-    blocks: list[dict] = []
-    for title, group in groups:
-        if not group:
-            continue
-        blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": title}})
-        for i in range(0, len(group), 25):  # Slack's limit per row of buttons
-            blocks.append({
-                "type": "actions",
-                "elements": [
-                    _button(f"{r.name} ●" if r in unsaved else r.name, f"repo_launch_named:{r}")
-                    for r in group[i:i + 25]
+    idle = [r for r in repos if _repo_session_name(r.name) not in set(sessions)]
+    if not idle:
+        return []
+
+    def label(repo: Path) -> str:
+        return f"{repo.name} ●" if repo in unsaved else repo.name
+
+    quick = [r for r in idle if r.name in favorites][:20]
+    quick += _recent_repos([r for r in idle if r not in quick])
+    rest = [r for r in idle if r not in quick]
+
+    blocks: list[dict] = [{"type": "section", "text": {"type": "mrkdwn", "text": "*Start a session*"}}]
+    if quick:
+        blocks.append({
+            "type": "actions",
+            "elements": [_button(label(r), f"repo_launch_named:{r}") for r in quick],
+        })
+    if rest:
+        blocks.append({
+            "type": "actions",
+            "elements": [{
+                "type": "static_select",
+                "action_id": "panel_repo_select",
+                "placeholder": {"type": "plain_text", "text": "All repos…" if not quick else "More repos…"},
+                "options": [
+                    {"text": {"type": "plain_text", "text": label(r)[:75]}, "value": str(r)}
+                    for r in rest[:100]  # Slack's limit
                 ],
-            })
+            }],
+        })
     if unsaved:
         blocks.append({
             "type": "context",
@@ -1525,6 +1566,12 @@ def main() -> None:
     @bot.action(re.compile(r"session_open:.+"))
     def _session_open(ack):
         ack()  # the button's url opens the session; Slack still expects an ack
+
+    @bot.action("panel_repo_select")
+    def _panel_repo_select(ack, body, client, say):
+        ack()
+        _launch_in_place(client, say, Path(body["actions"][0]["selected_option"]["value"]))
+        bot.update_message(client, body["channel"]["id"], body["message"]["ts"])
 
     @bot.action("panel_more")
     def _panel_more(ack, body, client, say):
