@@ -1243,31 +1243,32 @@ def _running_blocks(
     idle: dict[str, float] | None = None,
     unsaved: set[Path] = frozenset(),
 ) -> list:
-    """One row per running session: a link button named for it, and Stop."""
+    """One line per running session, with its link and a menu."""
     title = f"*Running ({len(sessions)})*" if sessions else "_No sessions running._"
     blocks: list[dict] = [{"type": "section", "text": {"type": "mrkdwn", "text": title}}]
     repo_for = {_repo_session_name(r.name): r for r in repos}
     for name in sessions[:10]:  # Slack allows 50 blocks per message
         repo = repo_for.get(name)
         url = _known_session_url(name)
-        # One row per session: Slack can't put two buttons beside a line of text,
-        # so the session's name and idle time go on the link button.
-        label = name.removeprefix(DEVICE_NAME + "-")
+        # Slack on phones gives each button its own row, so a session is a line
+        # of text with a compact menu beside it.
+        label = f"*{name.removeprefix(DEVICE_NAME + '-')}*"
         if repo in unsaved:
             label += " ●"
         if idle and name in idle:
             age = _format_idle(idle[name])
             label += " · now" if age == "just now" else f" · {age.split()[0]}"
-        buttons = []
+        options = []
         if url:
-            buttons.append(_button(f"{label}  ↗", f"session_open:{name}", url=url, style="primary"))
+            label += f"   <{url}|Open ↗>"
         elif repo:
-            # Launching a running repo fetches its existing link.
-            buttons.append(_button(f"{label}  · get link", f"repo_launch_named:{repo}"))
-        else:
-            blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": f"*{label}*"}})
-        buttons.append(_stop_button(name))
-        blocks.append({"type": "actions", "elements": buttons})
+            options.append({"text": {"type": "plain_text", "text": "Get link"}, "value": "link"})
+        options.append({"text": {"type": "plain_text", "text": "Stop…"}, "value": "stop"})
+        blocks.append({
+            "type": "section",
+            "text": {"type": "mrkdwn", "text": label},
+            "accessory": {"type": "overflow", "action_id": f"session_menu:{name}", "options": options},
+        })
     return blocks
 
 
@@ -1389,6 +1390,15 @@ def _favorites_modal(repos: list[Path], favorites: list[str]) -> dict:
         "label": {"type": "plain_text", "text": "Show these first"},
         "element": element,
     }])
+
+
+def _stop_modal(session_name: str) -> dict:
+    """Confirmation for Stop. A menu's own confirm box would cover every option."""
+    modal = _modal("stop_modal", "Stop session?", "Stop", [{
+        "type": "section",
+        "text": {"type": "mrkdwn", "text": f"Stop *{session_name}*? Anything it is doing now is lost."},
+    }])
+    return {**modal, "private_metadata": session_name}
 
 
 def _launch_in_place(client, say, repo: Path, task: str = "") -> None:
@@ -1533,6 +1543,21 @@ def main() -> None:
     @bot.action(re.compile(r"session_open:.+"))
     def _session_open(ack):
         ack()  # the button's url opens the session; Slack still expects an ack
+
+    @bot.action(re.compile(r"session_menu:.+"))
+    def _session_menu(ack, body, client, say):
+        ack()
+        action = body["actions"][0]
+        name = action["action_id"].split(":", 1)[1]
+        if action["selected_option"]["value"] == "stop":
+            client.views_open(trigger_id=body["trigger_id"], view=_stop_modal(name))
+            return
+        repo = next((r for r in list_repos() if _repo_session_name(r.name) == name), None)
+        if repo is None:
+            say(text=f"No repo found for *{name}*.")
+            return
+        _launch_in_place(client, say, repo)  # a running repo returns its existing link
+        bot.update_message(client, body["channel"]["id"], body["message"]["ts"])
 
     @bot.action("panel_more")
     def _panel_more(ack, body, client, say):
@@ -1735,6 +1760,16 @@ def main() -> None:
         )
         client.chat_postMessage(channel=ALLOWED_CHANNEL_ID, text=f"Running `{cmd}`…")
         client.chat_postMessage(channel=ALLOWED_CHANNEL_ID, text=run_bash_command(cmd))
+
+    @app.view("stop_modal")
+    def _stop_submit(ack, body, client):
+        ack()
+        try:
+            reply = kill_session(body["view"]["private_metadata"])
+        except subprocess.CalledProcessError as exc:
+            _post_error("Failed to stop session", exc)
+            reply = f"Failed to stop session: {exc}"
+        client.chat_postMessage(channel=ALLOWED_CHANNEL_ID, text=reply)
 
     @app.view("task_modal")
     def _task_submit(ack, body, client):
